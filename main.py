@@ -34,7 +34,9 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 TELEGRAM_SQUEEZE_COOLDOWN_SEC = int(os.getenv("TELEGRAM_SQUEEZE_COOLDOWN_SEC", "14400"))  # 기본 4시간 중복 방지
 TELEGRAM_ALERT_MIN_SCORE = float(os.getenv("TELEGRAM_ALERT_MIN_SCORE", "45.0"))
+TELEGRAM_VOL_COOLDOWN_SEC = int(os.getenv("TELEGRAM_VOL_COOLDOWN_SEC", "7200"))  # 거래량 급증 기본 2시간 중복 방지
 _squeeze_alert_history: dict[str, dict] = {}
+_vol_alert_history: dict[str, float] = {}
 
 # -------------------- DB 세팅 --------------------
 DATABASE_URL = os.getenv("dburl")
@@ -742,6 +744,142 @@ async def notify_squeeze_radar_alerts(client: httpx.AsyncClient, all_results: li
             }
         print(f"📨 [TELEGRAM] 스퀴즈 폭발 임박 {len(targets_to_send)}종목 알림 발송 완료")
 
+
+def evaluate_volume_spike_radar(
+    market: str,
+    tf_results: dict,
+    trade_activity: Optional[dict] = None,
+    order_flow: Optional[dict] = None
+) -> Optional[dict]:
+    """
+    스퀴즈 여부와 무관하게 10분봉/30분봉 거래량이 평균 대비 300% 이상 폭증하거나
+    5분 실시간 매수 체결대금이 3배 이상 급증하는 상방 수급 유입 코인을 탐지합니다.
+    """
+    m10 = tf_results.get("10m")
+    m30 = tf_results.get("30m")
+    h1 = tf_results.get("1h")
+    if not (m10 or m30):
+        return None
+
+    # 유령 호가 코인 노이즈 방지
+    if trade_activity and trade_activity.get("trade_count_10m", 0) < 15:
+        return None
+
+    vol_10m = m10.get("volume_ratio", 0.0) if m10 else 0.0
+    vol_30m = m30.get("volume_ratio", 0.0) if m30 else 0.0
+    max_vol_pct = max(vol_10m, vol_30m)
+
+    buy_ratio = order_flow.get("buy_volume_ratio") if order_flow else None
+    buy_spike_3x = bool(buy_ratio is not None and buy_ratio >= 3.0)
+
+    # 1. 거래량 폭증 조건 (캔들 300% 이상 또는 5분 매수 체결 3배 이상)
+    if not (max_vol_pct >= 300.0 or buy_spike_3x):
+        return None
+
+    # 2. 음봉 폭락 / 매도 폭탄 제외
+    if order_flow and order_flow.get("sell_spike") and (order_flow.get("down_score") or 0) >= 60.0:
+        return None
+
+    if vol_10m >= vol_30m and m10:
+        trigger_tf = "10m"
+        trigger_data = m10
+    elif m30:
+        trigger_tf = "30m"
+        trigger_data = m30
+    else:
+        trigger_tf = "10m"
+        trigger_data = m10
+
+    is_bull_candle = bool(trigger_data and trigger_data.get("price", 0) >= trigger_data.get("open", 0))
+    if not (is_bull_candle or buy_spike_3x):
+        return None
+
+    chg_24h = h1.get("change_24b_pct", 0.0) if h1 else (m30.get("change_24b_pct", 0.0) if m30 else 0.0)
+    score = (max_vol_pct / 100.0) + ((buy_ratio * 2.0) if buy_ratio else 0.0)
+
+    reason_parts = []
+    if max_vol_pct >= 300.0:
+        reason_parts.append(f"{trigger_tf} 거래량 {max_vol_pct:.0f}%")
+    if buy_spike_3x:
+        reason_parts.append(f"5m 매수 체결 {buy_ratio:.1f}배")
+
+    return {
+        "market": market,
+        "trigger_tf": trigger_tf if max_vol_pct >= 300.0 else "5m(체결)",
+        "vol_10m_pct": round(vol_10m, 1),
+        "vol_30m_pct": round(vol_30m, 1),
+        "max_vol_pct": round(max_vol_pct, 1),
+        "buy_ratio_5m": buy_ratio,
+        "change_24h_pct": chg_24h,
+        "score": round(score, 1),
+        "reason": " · ".join(reason_parts)
+    }
+
+
+def format_volume_telegram_message(targets: list, btc_regime: dict, now_str: str) -> str:
+    """거래량 폭증 코인 목록을 텔레그램 HTML 메시지로 포맷팅합니다."""
+    btc_safe = btc_regime.get("is_safe", True)
+    btc_icon = "🟢 양호" if btc_safe else "🔴 위험/약세"
+    btc_pb = btc_regime.get("btc_4h_pct_b", "-")
+    header = (
+        f"🚀 <b>[거래량 폭증 레이더] {len(targets)}종목 포착</b>\n"
+        f"📊 BTC 상태: {btc_icon} (4H %B {btc_pb}%)\n"
+        f"🕒 {now_str}\n"
+        f"━━━━━━━━━━━━━━━━━━"
+    )
+    lines = [header]
+    max_items = 10
+    for idx, item in enumerate(targets[:max_items], start=1):
+        market = item["market"]
+        price = item.get("price", 0.0)
+        vr = item["volume_radar"]
+        price_str = f"{price:,.0f}" if price >= 100 else (f"{price:,.2f}" if price >= 1 else f"{price:,.4f}")
+        chg_24h = vr.get("change_24h_pct", 0.0)
+        chg_str = f"{chg_24h:+.2f}%"
+        upbit_url = f"https://upbit.com/exchange?code=CRIX.UPBIT.{market}"
+
+        lines.append(
+            f"\n{idx}. <b>{market}</b> [{vr['trigger_tf']}] (점수 <b>{vr['score']}</b>)\n"
+            f"   • 현재가: {price_str}원 (24H {chg_str})\n"
+            f"   • {vr['reason']}\n"
+            f"   • <a href=\"{upbit_url}\">업비트 차트 바로가기</a>"
+        )
+
+    if len(targets) > max_items:
+        lines.append(f"\n... 외 {len(targets) - max_items}종목 (대시보드에서 전체 확인)")
+
+    return "\n".join(lines)
+
+
+async def notify_volume_spike_alerts(client: httpx.AsyncClient, all_results: list, btc_regime: dict, now_str: str):
+    """거래량 폭증 레이더 포착 종목을 쿨다운 체크 후 텔레그램으로 발송합니다."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    now_ts = time.time()
+    candidates = [item for item in all_results if item.get("volume_radar")]
+    if not candidates:
+        return
+
+    candidates.sort(key=lambda x: x["volume_radar"]["score"], reverse=True)
+
+    targets_to_send = []
+    for item in candidates:
+        market = item["market"]
+        last_ts = _vol_alert_history.get(market, 0.0)
+        if now_ts - last_ts >= TELEGRAM_VOL_COOLDOWN_SEC:
+            targets_to_send.append(item)
+
+    if not targets_to_send:
+        return
+
+    msg = format_volume_telegram_message(targets_to_send, btc_regime, now_str)
+    ok = await send_telegram_message(client, msg)
+    if ok:
+        for item in targets_to_send:
+            _vol_alert_history[item["market"]] = now_ts
+        print(f"📨 [TELEGRAM] 거래량 폭증 {len(targets_to_send)}종목 알림 발송 완료")
+
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     if out.empty:
@@ -1438,6 +1576,14 @@ async def analyze_single_market(
         order_flow=order_flow
     )
 
+    # [급등 수급 포착: 거래량 폭증 레이더]
+    volume_radar = evaluate_volume_spike_radar(
+        market,
+        tf_data,
+        trade_activity=trade_activity,
+        order_flow=order_flow
+    )
+
     return {
         "market": market,
         "price": current_price,
@@ -1446,6 +1592,7 @@ async def analyze_single_market(
         "order_flow": order_flow,
         "recommendation": recommendation,
         "squeeze_radar": squeeze_radar,
+        "volume_radar": volume_radar,
         "timeframes": tf_data
     }
 
@@ -1492,15 +1639,17 @@ async def run_market_pattern_collector_once():
             "total_markets": len(all_results),
             "recommended_count": len([x for x in all_results if x.get("recommendation")]),
             "squeeze_count": len([x for x in all_results if x.get("squeeze_radar")]),
+            "vol_spike_count": len([x for x in all_results if x.get("volume_radar")]),
             "data": all_results
         }
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] KRW {len(all_results)}개 코인 분석 완료 (추천 통과: {bb_pattern_cache['recommended_count']}개, 스퀴즈 임박: {bb_pattern_cache['squeeze_count']}개, BTC상태: {btc_regime.get('status')})")
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] KRW {len(all_results)}개 코인 분석 완료 (추천 통과: {bb_pattern_cache['recommended_count']}개, 스퀴즈 임박: {bb_pattern_cache['squeeze_count']}개, 거래량 폭증: {bb_pattern_cache['vol_spike_count']}개, BTC상태: {btc_regime.get('status')})")
 
     try:
         async with httpx.AsyncClient(timeout=10) as tg_client:
             await notify_squeeze_radar_alerts(tg_client, all_results, btc_regime, now_str)
+            await notify_volume_spike_alerts(tg_client, all_results, btc_regime, now_str)
     except Exception as e:
-        print(f"[TELEGRAM][ERR] 스퀴즈 알림 처리 중 오류: {e}")
+        print(f"[TELEGRAM][ERR] 스퀴즈/거래량 알림 처리 중 오류: {e}")
 
 async def bb_pattern_collector_loop():
     await asyncio.sleep(5)
@@ -1605,6 +1754,7 @@ async def get_bb_patterns(
     min_score: Optional[int] = None,
     only_recommended: Optional[str] = "false",
     only_squeeze: Optional[str] = "false",
+    only_vol_spike: Optional[str] = "false",
     activity_filter: Optional[str] = None  # 예: 'hot', 'normal', 'cold' 필터 지원 (선택사항)
 ):
     if bb_pattern_cache.get("status") == "initial":
@@ -1618,6 +1768,7 @@ async def get_bb_patterns(
 
     is_only_rec = str(only_recommended).strip().lower() in ("true", "1", "t", "y", "yes")
     is_only_squeeze = str(only_squeeze).strip().lower() in ("true", "1", "t", "y", "yes")
+    is_only_vol_spike = str(only_vol_spike).strip().lower() in ("true", "1", "t", "y", "yes")
 
     data = list(bb_pattern_cache.get("data", []))
 
@@ -1633,6 +1784,13 @@ async def get_bb_patterns(
             if item.get("squeeze_radar") is not None and isinstance(item.get("squeeze_radar"), dict)
         ]
         data.sort(key=lambda x: x["squeeze_radar"].get("score", 0), reverse=True)
+
+    if is_only_vol_spike:
+        data = [
+            item for item in data
+            if item.get("volume_radar") is not None and isinstance(item.get("volume_radar"), dict)
+        ]
+        data.sort(key=lambda x: x["volume_radar"].get("score", 0), reverse=True)
 
     if min_score is not None:
         data = [item for item in data if item.get("overall_score", 0) >= min_score]
@@ -1655,6 +1813,7 @@ async def get_bb_patterns(
         "total_analyzed": bb_pattern_cache.get("total_markets", 0),
         "recommended_count": bb_pattern_cache.get("recommended_count", 0),
         "squeeze_count": bb_pattern_cache.get("squeeze_count", 0),
+        "vol_spike_count": bb_pattern_cache.get("vol_spike_count", 0),
         "result_count": len(result_data),
         "coins": result_data
     }
@@ -1666,7 +1825,8 @@ async def aiget_bb_patterns(
     limit: Optional[int] = 150,
     min_score: Optional[int] = None,
     only_recommended: Optional[str] = "false",
-    only_squeeze: Optional[str] = "false"
+    only_squeeze: Optional[str] = "false",
+    only_vol_spike: Optional[str] = "false"
 ):
     if bb_pattern_cache["status"] == "initial":
         return templates.TemplateResponse(
@@ -1680,13 +1840,16 @@ async def aiget_bb_patterns(
                 "total_analyzed": 0,
                 "recommended_count": 0,
                 "squeeze_count": 0,
+                "vol_spike_count": 0,
                 "only_recommended": False,
-                "only_squeeze": False
+                "only_squeeze": False,
+                "only_vol_spike": False
             }
         )
 
     is_only_rec = str(only_recommended).strip().lower() in ("true", "1", "t", "y", "yes")
     is_only_squeeze = str(only_squeeze).strip().lower() in ("true", "1", "t", "y", "yes")
+    is_only_vol_spike = str(only_vol_spike).strip().lower() in ("true", "1", "t", "y", "yes")
     data = list(bb_pattern_cache.get("data", []))
 
     if is_only_rec:
@@ -1701,6 +1864,13 @@ async def aiget_bb_patterns(
             if item.get("squeeze_radar") is not None and isinstance(item.get("squeeze_radar"), dict)
         ]
         data.sort(key=lambda x: x["squeeze_radar"].get("score", 0), reverse=True)
+
+    if is_only_vol_spike:
+        data = [
+            item for item in data
+            if item.get("volume_radar") is not None and isinstance(item.get("volume_radar"), dict)
+        ]
+        data.sort(key=lambda x: x["volume_radar"].get("score", 0), reverse=True)
 
     if min_score is not None:
         data = [item for item in data if item.get("overall_score", 0) >= min_score]
@@ -1718,11 +1888,13 @@ async def aiget_bb_patterns(
             "total_analyzed": bb_pattern_cache.get("total_markets", 0),
             "recommended_count": bb_pattern_cache.get("recommended_count", 0),
             "squeeze_count": bb_pattern_cache.get("squeeze_count", 0),
+            "vol_spike_count": bb_pattern_cache.get("vol_spike_count", 0),
             "coins": coins_to_render,
             "min_score": min_score,
             "limit": limit,
             "only_recommended": is_only_rec,
-            "only_squeeze": is_only_squeeze
+            "only_squeeze": is_only_squeeze,
+            "only_vol_spike": is_only_vol_spike
         }
     )
 
