@@ -29,14 +29,23 @@ import dotenv
 
 dotenv.load_dotenv()
 
-# -------------------- 텔레그램 알림 세팅 --------------------
+# -------------------- 텔레그램 & 디스코드 알림 세팅 --------------------
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 TELEGRAM_SQUEEZE_COOLDOWN_SEC = int(os.getenv("TELEGRAM_SQUEEZE_COOLDOWN_SEC", "14400"))  # 기본 4시간 중복 방지
-TELEGRAM_ALERT_MIN_SCORE = float(os.getenv("TELEGRAM_ALERT_MIN_SCORE", "45.0"))
 TELEGRAM_VOL_COOLDOWN_SEC = int(os.getenv("TELEGRAM_VOL_COOLDOWN_SEC", "7200"))  # 거래량 급증 기본 2시간 중복 방지
+TELEGRAM_GLOBAL_COOLDOWN_SEC = int(os.getenv("TELEGRAM_GLOBAL_COOLDOWN_SEC", "1800"))  # 텔레그램 전체 최소 발송 간격 (기본 30분)
+TELEGRAM_ALERT_MIN_SCORE = float(os.getenv("TELEGRAM_ALERT_MIN_SCORE", "45.0"))
+
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
+DISCORD_SQUEEZE_COOLDOWN_SEC = int(os.getenv("DISCORD_SQUEEZE_COOLDOWN_SEC", "3600"))  # 디스코드 스퀴즈 1시간
+DISCORD_VOL_COOLDOWN_SEC = int(os.getenv("DISCORD_VOL_COOLDOWN_SEC", "1800"))  # 디스코드 거래량 30분
+
 _squeeze_alert_history: dict[str, dict] = {}
 _vol_alert_history: dict[str, float] = {}
+_telegram_last_sent_ts: float = 0.0
+_discord_squeeze_history: dict[str, dict] = {}
+_discord_vol_history: dict[str, float] = {}
 
 # -------------------- DB 세팅 --------------------
 DATABASE_URL = os.getenv("dburl")
@@ -667,82 +676,250 @@ async def send_telegram_message(client: httpx.AsyncClient, text: str) -> bool:
     return all_ok
 
 
-def format_squeeze_telegram_message(targets: list, btc_regime: dict, now_str: str) -> str:
-    """스퀴즈 폭발 임박 코인 목록을 텔레그램 HTML 메시지로 포맷팅합니다."""
-    btc_safe = btc_regime.get("is_safe", True)
-    btc_icon = "🟢 양호" if btc_safe else "🔴 위험/약세"
-    btc_pb = btc_regime.get("btc_4h_pct_b", "-")
-    header = (
-        f"⚡ <b>[스퀴즈 폭발 임박 레이더] {len(targets)}종목 포착</b>\n"
-        f"📊 BTC 상태: {btc_icon} (4H %B {btc_pb}%)\n"
-        f"🕒 {now_str}\n"
-        f"━━━━━━━━━━━━━━━━━━"
-    )
-    lines = [header]
-    max_items = 10
-    for idx, item in enumerate(targets[:max_items], start=1):
-        market = item["market"]
-        price = item.get("price", 0.0)
-        sq = item["squeeze_radar"]
-        stage_icon = "🚀" if sq["stage"] == "IGNITION" else "⏳"
-        price_str = f"{price:,.0f}" if price >= 100 else (f"{price:,.2f}" if price >= 1 else f"{price:,.4f}")
-        chg_24h = sq.get("change_24h_pct", 0.0)
-        chg_str = f"{chg_24h:+.2f}%"
-        upbit_url = f"https://upbit.com/exchange?code=CRIX.UPBIT.{market}"
-
-        lines.append(
-            f"\n{idx}. <b>{market}</b> [{stage_icon} {sq['stage_label']}] (점수 <b>{sq['score']}</b>)\n"
-            f"   • 현재가: {price_str}원 (24H {chg_str})\n"
-            f"   • {sq['reason']}\n"
-            f"   • <a href=\"{upbit_url}\">업비트 차트 바로가기</a>"
-        )
-
-    if len(targets) > max_items:
-        lines.append(f"\n... 외 {len(targets) - max_items}종목 (대시보드에서 전체 확인)")
-
-    return "\n".join(lines)
-
-
-async def notify_squeeze_radar_alerts(client: httpx.AsyncClient, all_results: list, btc_regime: dict, now_str: str):
-    """스퀴즈 레이더 포착 종목을 쿨다운 체크 후 텔레그램으로 발송합니다."""
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
-
-    now_ts = time.time()
+def _filter_squeeze_targets(
+    all_results: list,
+    history: dict,
+    cooldown_sec: int,
+    now_ts: float
+) -> list:
     candidates = [
         item for item in all_results
         if item.get("squeeze_radar") and item["squeeze_radar"].get("score", 0.0) >= TELEGRAM_ALERT_MIN_SCORE
     ]
-    if not candidates:
-        return
-
     candidates.sort(key=lambda x: x["squeeze_radar"]["score"], reverse=True)
-
-    targets_to_send = []
+    targets = []
     for item in candidates:
         market = item["market"]
         stage = item["squeeze_radar"]["stage"]
-        prev = _squeeze_alert_history.get(market)
+        prev = history.get(market)
         if prev is None:
-            targets_to_send.append(item)
+            targets.append(item)
         else:
             elapsed = now_ts - prev.get("ts", 0.0)
             upgraded = (prev.get("stage") == "PRE_BREAKOUT" and stage == "IGNITION")
-            if upgraded or elapsed >= TELEGRAM_SQUEEZE_COOLDOWN_SEC:
-                targets_to_send.append(item)
+            if upgraded or elapsed >= cooldown_sec:
+                targets.append(item)
+    return targets
 
-    if not targets_to_send:
+
+def _filter_volume_targets(
+    all_results: list,
+    history: dict,
+    cooldown_sec: int,
+    now_ts: float
+) -> list:
+    candidates = [item for item in all_results if item.get("volume_radar")]
+    candidates.sort(key=lambda x: x["volume_radar"]["score"], reverse=True)
+    targets = []
+    for item in candidates:
+        market = item["market"]
+        if now_ts - history.get(market, 0.0) >= cooldown_sec:
+            targets.append(item)
+    return targets
+
+
+def _fmt_price_krw(price: float) -> str:
+    if price >= 100:
+        return f"{price:,.0f}"
+    if price >= 1:
+        return f"{price:,.2f}"
+    return f"{price:,.4f}"
+
+
+def format_combined_telegram_message(
+    sq_targets: list,
+    vol_targets: list,
+    btc_regime: dict,
+    now_str: str
+) -> str:
+    """
+    텔레그램 스팸 필터 회피를 위해 외부 URL을 완전히 제거하고,
+    스퀴즈 + 거래량 폭증 종목을 각 최대 5개씩 1통으로 요약 포맷팅합니다.
+    """
+    btc_safe = btc_regime.get("is_safe", True)
+    btc_icon = "🟢 양호" if btc_safe else "🔴 위험/약세"
+    btc_pb = btc_regime.get("btc_4h_pct_b", "-")
+    lines = [
+        f"📡 <b>[mtPond 레이더 요약]</b>",
+        f"📊 BTC: {btc_icon} (4H %B {btc_pb}%) | {now_str}"
+    ]
+
+    if sq_targets:
+        lines.append(f"\n⚡ <b>스퀴즈 폭발 임박 ({len(sq_targets)}종목)</b>")
+        for idx, item in enumerate(sq_targets[:5], start=1):
+            sq = item["squeeze_radar"]
+            icon = "🚀" if sq["stage"] == "IGNITION" else "⏳"
+            p_str = _fmt_price_krw(item.get("price", 0.0))
+            lines.append(
+                f"{idx}. <b>{item['market']}</b> [{icon} {sq['stage_label']}] "
+                f"{p_str}원 ({sq.get('change_24h_pct', 0.0):+.1f}%)\n"
+                f"   └ {sq['reason']}"
+            )
+        if len(sq_targets) > 5:
+            lines.append(f"   ... 외 {len(sq_targets) - 5}종목")
+
+    if vol_targets:
+        lines.append(f"\n🚀 <b>거래량 폭증 ({len(vol_targets)}종목)</b>")
+        for idx, item in enumerate(vol_targets[:5], start=1):
+            vr = item["volume_radar"]
+            p_str = _fmt_price_krw(item.get("price", 0.0))
+            lines.append(
+                f"{idx}. <b>{item['market']}</b> [{vr['trigger_tf']}] "
+                f"{p_str}원 ({vr.get('change_24h_pct', 0.0):+.1f}%)\n"
+                f"   └ {vr['reason']}"
+            )
+        if len(vol_targets) > 5:
+            lines.append(f"   ... 외 {len(vol_targets) - 5}종목")
+
+    return "\n".join(lines)
+
+
+async def notify_telegram_combined_alerts(
+    client: httpx.AsyncClient,
+    all_results: list,
+    btc_regime: dict,
+    now_str: str
+):
+    """스퀴즈 + 거래량 폭증 알림을 글로벌 쿨다운 체크 후 1통으로 통합 발송합니다."""
+    global _telegram_last_sent_ts
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
 
-    msg = format_squeeze_telegram_message(targets_to_send, btc_regime, now_str)
+    now_ts = time.time()
+    if now_ts - _telegram_last_sent_ts < TELEGRAM_GLOBAL_COOLDOWN_SEC:
+        return
+
+    sq_targets = _filter_squeeze_targets(all_results, _squeeze_alert_history, TELEGRAM_SQUEEZE_COOLDOWN_SEC, now_ts)
+    vol_targets = _filter_volume_targets(all_results, _vol_alert_history, TELEGRAM_VOL_COOLDOWN_SEC, now_ts)
+
+    if not sq_targets and not vol_targets:
+        return
+
+    msg = format_combined_telegram_message(sq_targets, vol_targets, btc_regime, now_str)
     ok = await send_telegram_message(client, msg)
     if ok:
-        for item in targets_to_send:
+        _telegram_last_sent_ts = now_ts
+        for item in sq_targets:
             _squeeze_alert_history[item["market"]] = {
                 "ts": now_ts,
                 "stage": item["squeeze_radar"]["stage"],
             }
-        print(f"📨 [TELEGRAM] 스퀴즈 폭발 임박 {len(targets_to_send)}종목 알림 발송 완료")
+        for item in vol_targets:
+            _vol_alert_history[item["market"]] = now_ts
+        print(f"📨 [TELEGRAM] 통합 레이더 발송 완료 (스퀴즈 {len(sq_targets)}개, 거래량 {len(vol_targets)}개)")
+
+
+async def send_discord_webhook(client: httpx.AsyncClient, payload: dict) -> bool:
+    """설정된 디스코드 웹훅(콤마 구분 다중 지원)으로 메시지를 발송합니다."""
+    if not DISCORD_WEBHOOK_URL:
+        return False
+
+    urls = [u.strip() for u in DISCORD_WEBHOOK_URL.split(",") if u.strip()]
+    if not urls:
+        return False
+
+    all_ok = True
+    for url in urls:
+        try:
+            resp = await client.post(url, json=payload, timeout=8.0)
+            if resp.status_code not in (200, 204):
+                print(f"[DISCORD][WARN] 발송 실패(status={resp.status_code}): {resp.text[:200]}")
+                all_ok = False
+        except Exception as e:
+            print(f"[DISCORD][ERR] 발송 오류: {e}")
+            all_ok = False
+    return all_ok
+
+
+def build_discord_alert_payload(
+    sq_targets: list,
+    vol_targets: list,
+    btc_regime: dict,
+    now_str: str
+) -> dict:
+    """스퀴즈/거래량 폭증 포착 결과를 Discord Embed 페이로드로 생성합니다."""
+    btc_safe = btc_regime.get("is_safe", True)
+    btc_icon = "🟢 양호" if btc_safe else "🔴 위험/약세"
+    btc_pb = btc_regime.get("btc_4h_pct_b", "-")
+    embeds = []
+
+    if sq_targets:
+        sq_lines = []
+        for idx, item in enumerate(sq_targets[:10], start=1):
+            mkt = item["market"]
+            sq = item["squeeze_radar"]
+            icon = "🚀" if sq["stage"] == "IGNITION" else "⏳"
+            p_str = _fmt_price_krw(item.get("price", 0.0))
+            url = f"https://upbit.com/exchange?code=CRIX.UPBIT.{mkt}"
+            sq_lines.append(
+                f"**{idx}. [{mkt}]({url})** [{icon} {sq['stage_label']}] (점수 **{sq['score']}**)\n"
+                f"• 현재가: {p_str}원 (24H {sq.get('change_24h_pct', 0.0):+.2f}%)\n"
+                f"• {sq['reason']}"
+            )
+        if len(sq_targets) > 10:
+            sq_lines.append(f"... 외 {len(sq_targets) - 10}종목")
+        embeds.append({
+            "title": f"⚡ 스퀴즈 폭발 임박 레이더 ({len(sq_targets)}종목)",
+            "description": "\n\n".join(sq_lines)[:4000],
+            "color": 0x8B5CF6,
+            "footer": {"text": f"BTC: {btc_icon} (4H %B {btc_pb}%) · {now_str}"}
+        })
+
+    if vol_targets:
+        vol_lines = []
+        for idx, item in enumerate(vol_targets[:10], start=1):
+            mkt = item["market"]
+            vr = item["volume_radar"]
+            p_str = _fmt_price_krw(item.get("price", 0.0))
+            url = f"https://upbit.com/exchange?code=CRIX.UPBIT.{mkt}"
+            vol_lines.append(
+                f"**{idx}. [{mkt}]({url})** [{vr['trigger_tf']}] (점수 **{vr['score']}**)\n"
+                f"• 현재가: {p_str}원 (24H {vr.get('change_24h_pct', 0.0):+.2f}%)\n"
+                f"• {vr['reason']}"
+            )
+        if len(vol_targets) > 10:
+            vol_lines.append(f"... 외 {len(vol_targets) - 10}종목")
+        embeds.append({
+            "title": f"🚀 거래량 폭증 레이더 ({len(vol_targets)}종목)",
+            "description": "\n\n".join(vol_lines)[:4000],
+            "color": 0x10B981,
+            "footer": {"text": f"BTC: {btc_icon} (4H %B {btc_pb}%) · {now_str}"}
+        })
+
+    return {
+        "username": "mtPond 레이더",
+        "embeds": embeds[:10]
+    }
+
+
+async def notify_discord_alerts(
+    client: httpx.AsyncClient,
+    all_results: list,
+    btc_regime: dict,
+    now_str: str
+):
+    """디스코드 웹훅으로 스퀴즈/거래량 폭증 알림을 발송합니다."""
+    if not DISCORD_WEBHOOK_URL:
+        return
+
+    now_ts = time.time()
+    sq_targets = _filter_squeeze_targets(all_results, _discord_squeeze_history, DISCORD_SQUEEZE_COOLDOWN_SEC, now_ts)
+    vol_targets = _filter_volume_targets(all_results, _discord_vol_history, DISCORD_VOL_COOLDOWN_SEC, now_ts)
+
+    if not sq_targets and not vol_targets:
+        return
+
+    payload = build_discord_alert_payload(sq_targets, vol_targets, btc_regime, now_str)
+    ok = await send_discord_webhook(client, payload)
+    if ok:
+        for item in sq_targets:
+            _discord_squeeze_history[item["market"]] = {
+                "ts": now_ts,
+                "stage": item["squeeze_radar"]["stage"],
+            }
+        for item in vol_targets:
+            _discord_vol_history[item["market"]] = now_ts
+        print(f"📨 [DISCORD] 레이더 발송 완료 (스퀴즈 {len(sq_targets)}개, 거래량 {len(vol_targets)}개)")
 
 
 def evaluate_volume_spike_radar(
@@ -814,71 +991,6 @@ def evaluate_volume_spike_radar(
         "score": round(score, 1),
         "reason": " · ".join(reason_parts)
     }
-
-
-def format_volume_telegram_message(targets: list, btc_regime: dict, now_str: str) -> str:
-    """거래량 폭증 코인 목록을 텔레그램 HTML 메시지로 포맷팅합니다."""
-    btc_safe = btc_regime.get("is_safe", True)
-    btc_icon = "🟢 양호" if btc_safe else "🔴 위험/약세"
-    btc_pb = btc_regime.get("btc_4h_pct_b", "-")
-    header = (
-        f"🚀 <b>[거래량 폭증 레이더] {len(targets)}종목 포착</b>\n"
-        f"📊 BTC 상태: {btc_icon} (4H %B {btc_pb}%)\n"
-        f"🕒 {now_str}\n"
-        f"━━━━━━━━━━━━━━━━━━"
-    )
-    lines = [header]
-    max_items = 10
-    for idx, item in enumerate(targets[:max_items], start=1):
-        market = item["market"]
-        price = item.get("price", 0.0)
-        vr = item["volume_radar"]
-        price_str = f"{price:,.0f}" if price >= 100 else (f"{price:,.2f}" if price >= 1 else f"{price:,.4f}")
-        chg_24h = vr.get("change_24h_pct", 0.0)
-        chg_str = f"{chg_24h:+.2f}%"
-        upbit_url = f"https://upbit.com/exchange?code=CRIX.UPBIT.{market}"
-
-        lines.append(
-            f"\n{idx}. <b>{market}</b> [{vr['trigger_tf']}] (점수 <b>{vr['score']}</b>)\n"
-            f"   • 현재가: {price_str}원 (24H {chg_str})\n"
-            f"   • {vr['reason']}\n"
-            f"   • <a href=\"{upbit_url}\">업비트 차트 바로가기</a>"
-        )
-
-    if len(targets) > max_items:
-        lines.append(f"\n... 외 {len(targets) - max_items}종목 (대시보드에서 전체 확인)")
-
-    return "\n".join(lines)
-
-
-async def notify_volume_spike_alerts(client: httpx.AsyncClient, all_results: list, btc_regime: dict, now_str: str):
-    """거래량 폭증 레이더 포착 종목을 쿨다운 체크 후 텔레그램으로 발송합니다."""
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
-
-    now_ts = time.time()
-    candidates = [item for item in all_results if item.get("volume_radar")]
-    if not candidates:
-        return
-
-    candidates.sort(key=lambda x: x["volume_radar"]["score"], reverse=True)
-
-    targets_to_send = []
-    for item in candidates:
-        market = item["market"]
-        last_ts = _vol_alert_history.get(market, 0.0)
-        if now_ts - last_ts >= TELEGRAM_VOL_COOLDOWN_SEC:
-            targets_to_send.append(item)
-
-    if not targets_to_send:
-        return
-
-    msg = format_volume_telegram_message(targets_to_send, btc_regime, now_str)
-    ok = await send_telegram_message(client, msg)
-    if ok:
-        for item in targets_to_send:
-            _vol_alert_history[item["market"]] = now_ts
-        print(f"📨 [TELEGRAM] 거래량 폭증 {len(targets_to_send)}종목 알림 발송 완료")
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
@@ -1645,11 +1757,11 @@ async def run_market_pattern_collector_once():
     print(f"[{datetime.now().strftime('%H:%M:%S')}] KRW {len(all_results)}개 코인 분석 완료 (추천 통과: {bb_pattern_cache['recommended_count']}개, 스퀴즈 임박: {bb_pattern_cache['squeeze_count']}개, 거래량 폭증: {bb_pattern_cache['vol_spike_count']}개, BTC상태: {btc_regime.get('status')})")
 
     try:
-        async with httpx.AsyncClient(timeout=10) as tg_client:
-            await notify_squeeze_radar_alerts(tg_client, all_results, btc_regime, now_str)
-            await notify_volume_spike_alerts(tg_client, all_results, btc_regime, now_str)
+        async with httpx.AsyncClient(timeout=10) as alert_client:
+            await notify_telegram_combined_alerts(alert_client, all_results, btc_regime, now_str)
+            await notify_discord_alerts(alert_client, all_results, btc_regime, now_str)
     except Exception as e:
-        print(f"[TELEGRAM][ERR] 스퀴즈/거래량 알림 처리 중 오류: {e}")
+        print(f"[ALERT][ERR] 텔레그램/디스코드 알림 처리 중 오류: {e}")
 
 async def bb_pattern_collector_loop():
     await asyncio.sleep(5)
@@ -1740,13 +1852,39 @@ async def test_telegram_alert():
     test_msg = (
         f"✅ <b>[mtPond Advisor] 텔레그램 연동 테스트 성공</b>\n"
         f"🕒 {now_str}\n"
-        f"⚡ 스퀴즈 폭발 임박 코인 포착 시 이 채팅방으로 알림이 전송됩니다."
+        f"📡 스퀴즈 및 거래량 폭증 코인이 포착되면 요약 알림이 전송됩니다."
     )
     async with httpx.AsyncClient(timeout=10) as tg_client:
         ok = await send_telegram_message(tg_client, test_msg)
     if ok:
         return {"status": "ok", "message": "텔레그램 테스트 메시지 발송 성공"}
     return JSONResponse(status_code=500, content={"status": "error", "message": "텔레그램 메시지 발송 실패 (서버 로그 확인)"})
+
+
+@app.get("/api/discord/test")
+async def test_discord_alert():
+    if not DISCORD_WEBHOOK_URL:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "message": ".env에 DISCORD_WEBHOOK_URL이 설정되어 있지 않습니다."
+            }
+        )
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    payload = {
+        "username": "mtPond 레이더",
+        "embeds": [{
+            "title": "✅ [mtPond Advisor] 디스코드 웹훅 연동 테스트 성공",
+            "description": f"🕒 {now_str}\n⚡ 스퀴즈 폭발 임박 및 🚀 거래량 폭증 코인 포착 시 이 채널로 알림이 전송됩니다.",
+            "color": 0x38BDF8
+        }]
+    }
+    async with httpx.AsyncClient(timeout=10) as dc_client:
+        ok = await send_discord_webhook(dc_client, payload)
+    if ok:
+        return {"status": "ok", "message": "디스코드 테스트 메시지 발송 성공"}
+    return JSONResponse(status_code=500, content={"status": "error", "message": "디스코드 메시지 발송 실패 (서버 로그 확인)"})
 
 @app.get("/api/bb-patterns")
 async def get_bb_patterns(
