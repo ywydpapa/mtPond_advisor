@@ -560,23 +560,24 @@ def evaluate_squeeze_radar(
     order_flow: Optional[dict] = None
 ) -> Optional[dict]:
     """
-    오일러(EUL/KRW) 패턴과 같이 장기 초고압 스퀴즈(볼린저밴드 수축) 후
+    오일러(EUL/KRW) 패턴과 같이 30분봉 기준 초고압 스퀴즈(볼린저밴드 수축) 후
     상단 압박 및 거래량 시동이 걸리는 선제적 폭발 가능 종목을 탐지합니다.
     """
-    h1 = tf_results.get("1h")
     m30 = tf_results.get("30m")
-    if not h1:
+    m10 = tf_results.get("10m")
+    h1 = tf_results.get("1h")
+    if not m30:
         return None
 
-    bw_1h = h1.get("bw_pct", 99.0)
-    bw_rank_1h = h1.get("bw_rank_pct", 100.0)
-    sq_bars_1h = h1.get("squeeze_bars", 0)
-    pb_1h = h1.get("pct_b", 0.0)
-    chg_24h = h1.get("change_24b_pct", 0.0)
+    bw_30m = m30.get("bw_pct", 99.0)
+    bw_rank_30m = m30.get("bw_rank_pct", 100.0)
+    sq_bars_30m = m30.get("squeeze_bars", 0)
+    pb_30m = m30.get("pct_b", 0.0)
+    chg_24h = h1.get("change_24b_pct", 0.0) if h1 else m30.get("change_24b_pct", 0.0)
 
-    # 1. 초고도 밴드 수축 확인 (1시간봉 기준)
-    is_extreme_bw = (bw_1h <= 7.5 and sq_bars_1h >= 6)
-    is_relative_squeeze = (bw_1h <= 10.5 and bw_rank_1h <= 30.0 and sq_bars_1h >= 8)
+    # 1. 초고도 밴드 수축 확인 (30분봉 기준: 5~6시간 이상 극단적 압축)
+    is_extreme_bw = (bw_30m <= 6.0 and sq_bars_30m >= 10)
+    is_relative_squeeze = (bw_30m <= 8.5 and bw_rank_30m <= 30.0 and sq_bars_30m >= 12)
     if not (is_extreme_bw or is_relative_squeeze):
         return None
 
@@ -585,22 +586,22 @@ def evaluate_squeeze_radar(
         return None
 
     # 3. 바닥 탈출 & 상단 압박 (초고압 스퀴즈에서는 소폭 상승만으로도 %B가 120~180%까지 치솟을 수 있음)
-    pb_30m = m30.get("pct_b", 0.0) if m30 else 0.0
-    if not ((50.0 <= pb_1h <= 200.0) or (45.0 <= pb_1h < 50.0 and pb_30m >= 65.0)):
+    pb_10m = m10.get("pct_b", 0.0) if m10 else 0.0
+    if not ((50.0 <= pb_30m <= 200.0) or (45.0 <= pb_30m < 50.0 and pb_10m >= 65.0)):
         return None
 
-    # 4. 거래량 시동 또는 매수 체결 유입 확인
-    vol_1h = h1.get("volume_ratio", 0.0)
-    vol_30m = m30.get("volume_ratio", 0.0) if m30 else 0.0
-    max_vol = max(vol_1h, vol_30m)
+    # 4. 거래량 시동 또는 매수 체결 유입 확인 (30m 메인 + 10m 초동 보조)
+    vol_30m = m30.get("volume_ratio", 0.0)
+    vol_10m = m10.get("volume_ratio", 0.0) if m10 else 0.0
+    max_vol = max(vol_30m, vol_10m)
     buy_flow_up = bool(
         order_flow and (order_flow.get("buy_spike") is True or order_flow.get("direction") == "up")
     )
-    if not (max_vol >= 110.0 or buy_flow_up or pb_1h >= 65.0):
+    if not (max_vol >= 110.0 or buy_flow_up or pb_30m >= 65.0):
         return None
 
     # 단계 판정
-    if pb_1h >= 85.0 and max_vol >= 180.0:
+    if pb_30m >= 85.0 and max_vol >= 180.0:
         stage = "IGNITION"
         stage_label = "돌파 시동"
     else:
@@ -609,25 +610,26 @@ def evaluate_squeeze_radar(
 
     # 우선순위 점수 산정 (밴드폭이 좁고 수축 기간이 길며 거래량 시동이 걸릴수록 고득점)
     radar_score = (
-        (12.0 - min(bw_1h, 12.0)) * 3.0
-        + min(sq_bars_1h, 30) * 0.5
-        + max(0.0, pb_1h - 45.0) * 0.3
+        (10.0 - min(bw_30m, 10.0)) * 3.5
+        + min(sq_bars_30m, 40) * 0.4
+        + max(0.0, pb_30m - 45.0) * 0.3
         + min(max_vol / 100.0, 5.0) * 4.0
         + (5.0 if buy_flow_up else 0.0)
     )
 
     return {
         "market": market,
+        "timeframe": "30m",
         "stage": stage,
         "stage_label": stage_label,
-        "bw_1h_pct": bw_1h,
-        "bw_rank_1h_pct": bw_rank_1h,
-        "squeeze_bars_1h": sq_bars_1h,
-        "pct_b_1h": pb_1h,
+        "bw_30m_pct": bw_30m,
+        "bw_rank_30m_pct": bw_rank_30m,
+        "squeeze_bars_30m": sq_bars_30m,
+        "pct_b_30m": pb_30m,
         "change_24h_pct": chg_24h,
         "vol_ratio_max": round(max_vol, 1),
         "score": round(radar_score, 1),
-        "reason": f"1H 밴드폭 {bw_1h:.1f}%({sq_bars_1h}봉 수축) · %B {pb_1h:.0f}% · 거래량 {max_vol:.0f}%"
+        "reason": f"30m 밴드폭 {bw_30m:.1f}%({sq_bars_30m}봉 수축) · %B {pb_30m:.0f}% · 거래량 {max_vol:.0f}%"
     }
 
 
