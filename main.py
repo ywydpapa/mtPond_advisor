@@ -40,12 +40,16 @@ TELEGRAM_ALERT_MIN_SCORE = float(os.getenv("TELEGRAM_ALERT_MIN_SCORE", "45.0"))
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_SQUEEZE_COOLDOWN_SEC = int(os.getenv("DISCORD_SQUEEZE_COOLDOWN_SEC", "3600"))  # 디스코드 스퀴즈 1시간
 DISCORD_VOL_COOLDOWN_SEC = int(os.getenv("DISCORD_VOL_COOLDOWN_SEC", "1800"))  # 디스코드 거래량 30분
+DISCORD_OB_COOLDOWN_SEC = int(os.getenv("DISCORD_OB_COOLDOWN_SEC", "1800"))  # 디스코드 호가 이상 30분
+TELEGRAM_OB_COOLDOWN_SEC = int(os.getenv("TELEGRAM_OB_COOLDOWN_SEC", "7200"))  # 텔레그램 호가 이상 2시간
 
 _squeeze_alert_history: dict[str, dict] = {}
 _vol_alert_history: dict[str, float] = {}
+_ob_alert_history: dict[str, float] = {}
 _telegram_last_sent_ts: float = 0.0
 _discord_squeeze_history: dict[str, dict] = {}
 _discord_vol_history: dict[str, float] = {}
+_discord_ob_history: dict[str, float] = {}
 
 # -------------------- DB 세팅 --------------------
 DATABASE_URL = os.getenv("dburl")
@@ -62,6 +66,10 @@ trade_counts = defaultdict(int)
 trade_flow_buckets = defaultdict(lambda: deque(maxlen=21))
 ORDER_FLOW_BUCKET_MS = 5 * 60 * 1000
 ORDER_FLOW_BASELINE_BUCKETS = 3
+orderbook_latest: dict[str, dict] = {}
+orderbook_history = defaultdict(lambda: deque(maxlen=36))  # 10초 간격 약 6분 보관
+_ob_last_sample_ts: dict[str, float] = {}
+_ob_last_hist_ts: dict[str, float] = {}
 krw_markets: List[str] = []
 _collect_tasks_started = False
 
@@ -166,6 +174,140 @@ async def upbit_collector(markets_chunk: List[str]):
             raise
         except Exception:
             await asyncio.sleep(1.0)
+
+
+def record_orderbook_snapshot(ob: dict, now_ts: Optional[float] = None):
+    """업비트 orderbook 메시지를 파싱하여 총량 및 현재가 근접 집중도를 기록합니다."""
+    market = ob.get("code")
+    units = ob.get("orderbook_units")
+    if not market or not isinstance(units, list) or not units:
+        return
+
+    ts = now_ts if now_ts is not None else time.time()
+    if ts - _ob_last_sample_ts.get(market, 0.0) < 1.5:
+        return
+    _ob_last_sample_ts[market] = ts
+
+    best_ask = float(units[0].get("ask_price") or 0.0)
+    best_bid = float(units[0].get("bid_price") or 0.0)
+    if best_ask <= 0 or best_bid <= 0:
+        return
+    mid_price = (best_ask + best_bid) / 2.0
+    near_upper = mid_price * 1.007  # 현재가 +0.7%
+    near_lower = mid_price * 0.993  # 현재가 -0.7%
+
+    total_bid_krw = 0.0
+    total_ask_krw = 0.0
+    near_bid_krw = 0.0
+    near_ask_krw = 0.0
+
+    for idx, u in enumerate(units):
+        ap = float(u.get("ask_price") or 0.0)
+        asize = float(u.get("ask_size") or 0.0)
+        bp = float(u.get("bid_price") or 0.0)
+        bsize = float(u.get("bid_size") or 0.0)
+
+        ask_val = ap * asize
+        bid_val = bp * bsize
+        total_ask_krw += ask_val
+        total_bid_krw += bid_val
+
+        # 현재가 ±0.7% 이내이거나 최우선 1~2호가 물량을 근접 물량으로 집계
+        if ap > 0 and (ap <= near_upper or idx < 2):
+            near_ask_krw += ask_val
+        if bp > 0 and (bp >= near_lower or idx < 2):
+            near_bid_krw += bid_val
+
+    total_krw = total_bid_krw + total_ask_krw
+    if total_krw <= 0:
+        return
+
+    near_bid_ratio = (near_bid_krw / total_bid_krw * 100.0) if total_bid_krw > 0 else 0.0
+    near_ask_ratio = (near_ask_krw / total_ask_krw * 100.0) if total_ask_krw > 0 else 0.0
+    near_total_ratio = (near_bid_krw + near_ask_krw) / total_krw * 100.0
+    bid_ask_ratio = (total_bid_krw / total_ask_krw) if total_ask_krw > 0 else 1.0
+
+    snap = {
+        "ts": ts,
+        "mid_price": mid_price,
+        "total_bid_krw": round(total_bid_krw, 0),
+        "total_ask_krw": round(total_ask_krw, 0),
+        "near_bid_ratio": round(near_bid_ratio, 1),
+        "near_ask_ratio": round(near_ask_ratio, 1),
+        "near_total_ratio": round(near_total_ratio, 1),
+        "bid_ask_ratio": round(bid_ask_ratio, 2),
+    }
+    orderbook_latest[market] = snap
+
+    if ts - _ob_last_hist_ts.get(market, 0.0) >= 10.0:
+        _ob_last_hist_ts[market] = ts
+        orderbook_history[market].append(snap)
+
+
+def calculate_orderbook_signal(market: str) -> dict:
+    """최근 호가 히스토리 대비 총량 급변 및 근접 호가 밀집도를 계산합니다."""
+    curr = orderbook_latest.get(market)
+    hist = list(orderbook_history.get(market, []))
+    if not curr:
+        return {"status": "no_data", "history_count": 0}
+
+    # 직전 20초(2개) 제외한 최소 40초~5분 평균을 베이스라인으로 사용
+    baseline = hist[:-2] if len(hist) >= 6 else hist[:-1]
+    if len(baseline) < 3:
+        return {
+            "status": "collecting",
+            "history_count": len(hist),
+            **curr,
+            "bid_change_pct": 0.0,
+            "ask_change_pct": 0.0,
+            "near_diff_pctp": 0.0,
+        }
+
+    avg_bid = sum(h["total_bid_krw"] for h in baseline) / len(baseline)
+    avg_ask = sum(h["total_ask_krw"] for h in baseline) / len(baseline)
+    avg_near = sum(h["near_total_ratio"] for h in baseline) / len(baseline)
+
+    # 스푸핑 방어: 최근 2개 스냅샷 평균(약 10~20초 유지)과 현재값을 보수적으로 비교
+    recent = hist[-2:] if len(hist) >= 2 else [curr]
+    sustained_bid = min(curr["total_bid_krw"], sum(r["total_bid_krw"] for r in recent) / len(recent))
+    sustained_ask = sum(r["total_ask_krw"] for r in recent) / len(recent)
+    sustained_near = min(curr["near_total_ratio"], sum(r["near_total_ratio"] for r in recent) / len(recent))
+
+    bid_change_pct = ((sustained_bid - avg_bid) / avg_bid * 100.0) if avg_bid > 0 else 0.0
+    ask_change_pct = ((sustained_ask - avg_ask) / avg_ask * 100.0) if avg_ask > 0 else 0.0
+    near_diff_pctp = sustained_near - avg_near
+
+    return {
+        "status": "ok",
+        "history_count": len(hist),
+        **curr,
+        "bid_change_pct": round(bid_change_pct, 1),
+        "ask_change_pct": round(ask_change_pct, 1),
+        "near_diff_pctp": round(near_diff_pctp, 1),
+    }
+
+
+async def upbit_orderbook_collector(markets_chunk: List[str]):
+    """업비트 실시간 호가(orderbook) 웹소켓 수집기"""
+    uri = "wss://api.upbit.com/websocket/v1"
+    subscribe_fmt = [
+        {"ticket": "mtPond_ob"},
+        {"type": "orderbook", "codes": markets_chunk},
+    ]
+    while True:
+        try:
+            async with websockets.connect(uri, ping_interval=20, ping_timeout=20) as ws:
+                await ws.send(json.dumps(subscribe_fmt))
+                while True:
+                    data = await ws.recv()
+                    if isinstance(data, (bytes, bytearray)):
+                        data = data.decode("utf-8")
+                    ob = json.loads(data)
+                    record_orderbook_snapshot(ob)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await asyncio.sleep(1.5)
 
 def _advance_trade_flow_buckets(market: str, current_bucket: int):
     buckets = trade_flow_buckets[market]
@@ -702,14 +844,76 @@ def _filter_squeeze_targets(
     return targets
 
 
+def evaluate_orderbook_radar(
+    market: str,
+    ob_signal: Optional[dict],
+    trade_activity: Optional[dict] = None
+) -> Optional[dict]:
+    """
+    총 매수/매도 호가창 총량 급변(매수벽 급증/매도벽 소화) 또는
+    현재가 ±0.7% 주위로 호가 물량이 급격히 모이는 현상을 감지합니다.
+    """
+    if not ob_signal or ob_signal.get("status") != "ok":
+        return None
+    if trade_activity and trade_activity.get("trade_count_10m", 0) < 10:
+        return None
+
+    bid_chg = ob_signal.get("bid_change_pct", 0.0)
+    ask_chg = ob_signal.get("ask_change_pct", 0.0)
+    near_ratio = ob_signal.get("near_total_ratio", 0.0)
+    near_diff = ob_signal.get("near_diff_pctp", 0.0)
+    ba_ratio = ob_signal.get("bid_ask_ratio", 1.0)
+    total_bid = ob_signal.get("total_bid_krw", 0.0)
+
+    is_bid_surge = (bid_chg >= 120.0 and total_bid >= 20_000_000 and ba_ratio >= 1.2)
+    is_ask_drain = (ask_chg <= -45.0 and ba_ratio >= 1.3)
+    is_near_cluster = (near_ratio >= 45.0 and near_diff >= 15.0)
+
+    if not (is_bid_surge or is_ask_drain or is_near_cluster):
+        return None
+
+    labels = []
+    reasons = []
+    if is_bid_surge:
+        labels.append("매수벽 급증")
+        reasons.append(f"매수총량 {bid_chg:+.0f}%")
+    if is_ask_drain:
+        labels.append("매도벽 소화")
+        reasons.append(f"매도총량 {ask_chg:+.0f}%")
+    if is_near_cluster:
+        labels.append("근접 호가 밀집")
+        reasons.append(f"근접호가 {near_ratio:.1f}%({near_diff:+.1f}%p)")
+
+    reasons.append(f"매수/매도비 {ba_ratio:.2f}")
+    score = (
+        max(0.0, bid_chg / 20.0)
+        + max(0.0, near_diff * 0.8)
+        + (10.0 if is_ask_drain else 0.0)
+    )
+
+    return {
+        "market": market,
+        "label": "+".join(labels),
+        "bid_change_pct": bid_chg,
+        "ask_change_pct": ask_chg,
+        "near_total_ratio": near_ratio,
+        "near_diff_pctp": near_diff,
+        "bid_ask_ratio": ba_ratio,
+        "total_bid_krw": total_bid,
+        "score": round(score, 1),
+        "reason": " · ".join(reasons)
+    }
+
+
 def _filter_volume_targets(
     all_results: list,
     history: dict,
     cooldown_sec: int,
-    now_ts: float
+    now_ts: float,
+    radar_key: str = "volume_radar"
 ) -> list:
-    candidates = [item for item in all_results if item.get("volume_radar")]
-    candidates.sort(key=lambda x: x["volume_radar"]["score"], reverse=True)
+    candidates = [item for item in all_results if item.get(radar_key)]
+    candidates.sort(key=lambda x: x[radar_key]["score"], reverse=True)
     targets = []
     for item in candidates:
         market = item["market"]
@@ -730,12 +934,14 @@ def format_combined_telegram_message(
     sq_targets: list,
     vol_targets: list,
     btc_regime: dict,
-    now_str: str
+    now_str: str,
+    ob_targets: Optional[list] = None
 ) -> str:
     """
     텔레그램 스팸 필터 회피를 위해 외부 URL을 완전히 제거하고,
-    스퀴즈 + 거래량 폭증 종목을 각 최대 5개씩 1통으로 요약 포맷팅합니다.
+    스퀴즈 + 거래량 폭증 + 호가창 이상 종목을 각 최대 5개씩 1통으로 요약 포맷팅합니다.
     """
+    ob_targets = ob_targets or []
     btc_safe = btc_regime.get("is_safe", True)
     btc_icon = "🟢 양호" if btc_safe else "🔴 위험/약세"
     btc_pb = btc_regime.get("btc_4h_pct_b", "-")
@@ -771,6 +977,18 @@ def format_combined_telegram_message(
         if len(vol_targets) > 5:
             lines.append(f"   ... 외 {len(vol_targets) - 5}종목")
 
+    if ob_targets:
+        lines.append(f"\n🧱 <b>호가창 이상 감지 ({len(ob_targets)}종목)</b>")
+        for idx, item in enumerate(ob_targets[:5], start=1):
+            ob = item["orderbook_radar"]
+            p_str = _fmt_price_krw(item.get("price", 0.0))
+            lines.append(
+                f"{idx}. <b>{item['market']}</b> [{ob['label']}] {p_str}원\n"
+                f"   └ {ob['reason']}"
+            )
+        if len(ob_targets) > 5:
+            lines.append(f"   ... 외 {len(ob_targets) - 5}종목")
+
     return "\n".join(lines)
 
 
@@ -780,7 +998,7 @@ async def notify_telegram_combined_alerts(
     btc_regime: dict,
     now_str: str
 ):
-    """스퀴즈 + 거래량 폭증 알림을 글로벌 쿨다운 체크 후 1통으로 통합 발송합니다."""
+    """스퀴즈 + 거래량 폭증 + 호가 이상 알림을 글로벌 쿨다운 체크 후 1통으로 통합 발송합니다."""
     global _telegram_last_sent_ts
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
@@ -790,12 +1008,13 @@ async def notify_telegram_combined_alerts(
         return
 
     sq_targets = _filter_squeeze_targets(all_results, _squeeze_alert_history, TELEGRAM_SQUEEZE_COOLDOWN_SEC, now_ts)
-    vol_targets = _filter_volume_targets(all_results, _vol_alert_history, TELEGRAM_VOL_COOLDOWN_SEC, now_ts)
+    vol_targets = _filter_volume_targets(all_results, _vol_alert_history, TELEGRAM_VOL_COOLDOWN_SEC, now_ts, "volume_radar")
+    ob_targets = _filter_volume_targets(all_results, _ob_alert_history, TELEGRAM_OB_COOLDOWN_SEC, now_ts, "orderbook_radar")
 
-    if not sq_targets and not vol_targets:
+    if not sq_targets and not vol_targets and not ob_targets:
         return
 
-    msg = format_combined_telegram_message(sq_targets, vol_targets, btc_regime, now_str)
+    msg = format_combined_telegram_message(sq_targets, vol_targets, btc_regime, now_str, ob_targets=ob_targets)
     ok = await send_telegram_message(client, msg)
     if ok:
         _telegram_last_sent_ts = now_ts
@@ -806,7 +1025,9 @@ async def notify_telegram_combined_alerts(
             }
         for item in vol_targets:
             _vol_alert_history[item["market"]] = now_ts
-        print(f"📨 [TELEGRAM] 통합 레이더 발송 완료 (스퀴즈 {len(sq_targets)}개, 거래량 {len(vol_targets)}개)")
+        for item in ob_targets:
+            _ob_alert_history[item["market"]] = now_ts
+        print(f"📨 [TELEGRAM] 통합 레이더 발송 완료 (스퀴즈 {len(sq_targets)}개, 거래량 {len(vol_targets)}개, 호가 {len(ob_targets)}개)")
 
 
 async def send_discord_webhook(client: httpx.AsyncClient, payload: dict) -> bool:
@@ -835,9 +1056,11 @@ def build_discord_alert_payload(
     sq_targets: list,
     vol_targets: list,
     btc_regime: dict,
-    now_str: str
+    now_str: str,
+    ob_targets: Optional[list] = None
 ) -> dict:
-    """스퀴즈/거래량 폭증 포착 결과를 Discord Embed 페이로드로 생성합니다."""
+    """스퀴즈/거래량 폭증/호가창 이상 포착 결과를 Discord Embed 페이로드로 생성합니다."""
+    ob_targets = ob_targets or []
     btc_safe = btc_regime.get("is_safe", True)
     btc_icon = "🟢 양호" if btc_safe else "🔴 위험/약세"
     btc_pb = btc_regime.get("btc_4h_pct_b", "-")
@@ -886,6 +1109,27 @@ def build_discord_alert_payload(
             "footer": {"text": f"BTC: {btc_icon} (4H %B {btc_pb}%) · {now_str}"}
         })
 
+    if ob_targets:
+        ob_lines = []
+        for idx, item in enumerate(ob_targets[:10], start=1):
+            mkt = item["market"]
+            ob = item["orderbook_radar"]
+            p_str = _fmt_price_krw(item.get("price", 0.0))
+            url = f"https://upbit.com/exchange?code=CRIX.UPBIT.{mkt}"
+            ob_lines.append(
+                f"**{idx}. [{mkt}]({url})** [{ob['label']}] (점수 **{ob['score']}**)\n"
+                f"• 현재가: {p_str}원\n"
+                f"• {ob['reason']}"
+            )
+        if len(ob_targets) > 10:
+            ob_lines.append(f"... 외 {len(ob_targets) - 10}종목")
+        embeds.append({
+            "title": f"🧱 호가창 이상 감지 레이더 ({len(ob_targets)}종목)",
+            "description": "\n\n".join(ob_lines)[:4000],
+            "color": 0x06B6D4,
+            "footer": {"text": f"BTC: {btc_icon} (4H %B {btc_pb}%) · {now_str}"}
+        })
+
     return {
         "username": "mtPond 레이더",
         "embeds": embeds[:10]
@@ -898,18 +1142,19 @@ async def notify_discord_alerts(
     btc_regime: dict,
     now_str: str
 ):
-    """디스코드 웹훅으로 스퀴즈/거래량 폭증 알림을 발송합니다."""
+    """디스코드 웹훅으로 스퀴즈/거래량 폭증/호가창 이상 알림을 발송합니다."""
     if not DISCORD_WEBHOOK_URL:
         return
 
     now_ts = time.time()
     sq_targets = _filter_squeeze_targets(all_results, _discord_squeeze_history, DISCORD_SQUEEZE_COOLDOWN_SEC, now_ts)
-    vol_targets = _filter_volume_targets(all_results, _discord_vol_history, DISCORD_VOL_COOLDOWN_SEC, now_ts)
+    vol_targets = _filter_volume_targets(all_results, _discord_vol_history, DISCORD_VOL_COOLDOWN_SEC, now_ts, "volume_radar")
+    ob_targets = _filter_volume_targets(all_results, _discord_ob_history, DISCORD_OB_COOLDOWN_SEC, now_ts, "orderbook_radar")
 
-    if not sq_targets and not vol_targets:
+    if not sq_targets and not vol_targets and not ob_targets:
         return
 
-    payload = build_discord_alert_payload(sq_targets, vol_targets, btc_regime, now_str)
+    payload = build_discord_alert_payload(sq_targets, vol_targets, btc_regime, now_str, ob_targets=ob_targets)
     ok = await send_discord_webhook(client, payload)
     if ok:
         for item in sq_targets:
@@ -919,7 +1164,9 @@ async def notify_discord_alerts(
             }
         for item in vol_targets:
             _discord_vol_history[item["market"]] = now_ts
-        print(f"📨 [DISCORD] 레이더 발송 완료 (스퀴즈 {len(sq_targets)}개, 거래량 {len(vol_targets)}개)")
+        for item in ob_targets:
+            _discord_ob_history[item["market"]] = now_ts
+        print(f"📨 [DISCORD] 레이더 발송 완료 (스퀴즈 {len(sq_targets)}개, 거래량 {len(vol_targets)}개, 호가 {len(ob_targets)}개)")
 
 
 def evaluate_volume_spike_radar(
@@ -1696,15 +1943,25 @@ async def analyze_single_market(
         order_flow=order_flow
     )
 
+    # [호가창 이상 감지: 총량 급변 & 현재가 근접 밀집]
+    ob_signal = calculate_orderbook_signal(market)
+    orderbook_radar = evaluate_orderbook_radar(
+        market,
+        ob_signal,
+        trade_activity=trade_activity
+    )
+
     return {
         "market": market,
         "price": current_price,
         "overall_score": total_score,
         "trade_activity": trade_activity,
         "order_flow": order_flow,
+        "orderbook_signal": ob_signal,
         "recommendation": recommendation,
         "squeeze_radar": squeeze_radar,
         "volume_radar": volume_radar,
+        "orderbook_radar": orderbook_radar,
         "timeframes": tf_data
     }
 
@@ -1752,9 +2009,10 @@ async def run_market_pattern_collector_once():
             "recommended_count": len([x for x in all_results if x.get("recommendation")]),
             "squeeze_count": len([x for x in all_results if x.get("squeeze_radar")]),
             "vol_spike_count": len([x for x in all_results if x.get("volume_radar")]),
+            "ob_radar_count": len([x for x in all_results if x.get("orderbook_radar")]),
             "data": all_results
         }
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] KRW {len(all_results)}개 코인 분석 완료 (추천 통과: {bb_pattern_cache['recommended_count']}개, 스퀴즈 임박: {bb_pattern_cache['squeeze_count']}개, 거래량 폭증: {bb_pattern_cache['vol_spike_count']}개, BTC상태: {btc_regime.get('status')})")
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] KRW {len(all_results)}개 코인 분석 완료 (추천 통과: {bb_pattern_cache['recommended_count']}개, 스퀴즈 임박: {bb_pattern_cache['squeeze_count']}개, 거래량 폭증: {bb_pattern_cache['vol_spike_count']}개, 호가 이상: {bb_pattern_cache['ob_radar_count']}개, BTC상태: {btc_regime.get('status')})")
 
     try:
         async with httpx.AsyncClient(timeout=10) as alert_client:
@@ -1797,6 +2055,7 @@ async def lifespan(app: FastAPI):
         krw_markets = await get_krw_markets()
         for chunk in chunk_markets(krw_markets, 50):
             asyncio.create_task(upbit_collector(chunk))
+            asyncio.create_task(upbit_orderbook_collector(chunk))
         asyncio.create_task(reset_trade_counts())
         asyncio.create_task(trend_loop())
         start_bb_collector_once()
@@ -1893,6 +2152,7 @@ async def get_bb_patterns(
     only_recommended: Optional[str] = "false",
     only_squeeze: Optional[str] = "false",
     only_vol_spike: Optional[str] = "false",
+    only_orderbook: Optional[str] = "false",
     activity_filter: Optional[str] = None  # 예: 'hot', 'normal', 'cold' 필터 지원 (선택사항)
 ):
     if bb_pattern_cache.get("status") == "initial":
@@ -1907,6 +2167,7 @@ async def get_bb_patterns(
     is_only_rec = str(only_recommended).strip().lower() in ("true", "1", "t", "y", "yes")
     is_only_squeeze = str(only_squeeze).strip().lower() in ("true", "1", "t", "y", "yes")
     is_only_vol_spike = str(only_vol_spike).strip().lower() in ("true", "1", "t", "y", "yes")
+    is_only_ob = str(only_orderbook).strip().lower() in ("true", "1", "t", "y", "yes")
 
     data = list(bb_pattern_cache.get("data", []))
 
@@ -1929,6 +2190,13 @@ async def get_bb_patterns(
             if item.get("volume_radar") is not None and isinstance(item.get("volume_radar"), dict)
         ]
         data.sort(key=lambda x: x["volume_radar"].get("score", 0), reverse=True)
+
+    if is_only_ob:
+        data = [
+            item for item in data
+            if item.get("orderbook_radar") is not None and isinstance(item.get("orderbook_radar"), dict)
+        ]
+        data.sort(key=lambda x: x["orderbook_radar"].get("score", 0), reverse=True)
 
     if min_score is not None:
         data = [item for item in data if item.get("overall_score", 0) >= min_score]
@@ -1943,6 +2211,7 @@ async def get_bb_patterns(
     result_data = data[:limit] if limit is not None else data
     for item in result_data:
         item["order_flow"] = calculate_order_flow_signal(item["market"])
+        item["orderbook_signal"] = calculate_orderbook_signal(item["market"])
 
     return {
         "status": bb_pattern_cache.get("status"),
@@ -1952,6 +2221,7 @@ async def get_bb_patterns(
         "recommended_count": bb_pattern_cache.get("recommended_count", 0),
         "squeeze_count": bb_pattern_cache.get("squeeze_count", 0),
         "vol_spike_count": bb_pattern_cache.get("vol_spike_count", 0),
+        "ob_radar_count": bb_pattern_cache.get("ob_radar_count", 0),
         "result_count": len(result_data),
         "coins": result_data
     }
@@ -1964,7 +2234,8 @@ async def aiget_bb_patterns(
     min_score: Optional[int] = None,
     only_recommended: Optional[str] = "false",
     only_squeeze: Optional[str] = "false",
-    only_vol_spike: Optional[str] = "false"
+    only_vol_spike: Optional[str] = "false",
+    only_orderbook: Optional[str] = "false"
 ):
     if bb_pattern_cache["status"] == "initial":
         return templates.TemplateResponse(
@@ -1979,15 +2250,18 @@ async def aiget_bb_patterns(
                 "recommended_count": 0,
                 "squeeze_count": 0,
                 "vol_spike_count": 0,
+                "ob_radar_count": 0,
                 "only_recommended": False,
                 "only_squeeze": False,
-                "only_vol_spike": False
+                "only_vol_spike": False,
+                "only_orderbook": False
             }
         )
 
     is_only_rec = str(only_recommended).strip().lower() in ("true", "1", "t", "y", "yes")
     is_only_squeeze = str(only_squeeze).strip().lower() in ("true", "1", "t", "y", "yes")
     is_only_vol_spike = str(only_vol_spike).strip().lower() in ("true", "1", "t", "y", "yes")
+    is_only_ob = str(only_orderbook).strip().lower() in ("true", "1", "t", "y", "yes")
     data = list(bb_pattern_cache.get("data", []))
 
     if is_only_rec:
@@ -2010,12 +2284,20 @@ async def aiget_bb_patterns(
         ]
         data.sort(key=lambda x: x["volume_radar"].get("score", 0), reverse=True)
 
+    if is_only_ob:
+        data = [
+            item for item in data
+            if item.get("orderbook_radar") is not None and isinstance(item.get("orderbook_radar"), dict)
+        ]
+        data.sort(key=lambda x: x["orderbook_radar"].get("score", 0), reverse=True)
+
     if min_score is not None:
         data = [item for item in data if item.get("overall_score", 0) >= min_score]
 
     coins_to_render = data[:limit] if limit is not None else data
     for item in coins_to_render:
         item["order_flow"] = calculate_order_flow_signal(item["market"])
+        item["orderbook_signal"] = calculate_orderbook_signal(item["market"])
 
     return templates.TemplateResponse(
         "bb_patterns.html",
@@ -2027,12 +2309,14 @@ async def aiget_bb_patterns(
             "recommended_count": bb_pattern_cache.get("recommended_count", 0),
             "squeeze_count": bb_pattern_cache.get("squeeze_count", 0),
             "vol_spike_count": bb_pattern_cache.get("vol_spike_count", 0),
+            "ob_radar_count": bb_pattern_cache.get("ob_radar_count", 0),
             "coins": coins_to_render,
             "min_score": min_score,
             "limit": limit,
             "only_recommended": is_only_rec,
             "only_squeeze": is_only_squeeze,
-            "only_vol_spike": is_only_vol_spike
+            "only_vol_spike": is_only_vol_spike,
+            "only_orderbook": is_only_ob
         }
     )
 
