@@ -2320,6 +2320,81 @@ async def aiget_bb_patterns(
         }
     )
 
+_advisor_ticker_cache: dict = {"ts": 0.0, "prices": {}}
+_advisor_ticker_lock = asyncio.Lock()
+_advisor_candle_cache: dict[tuple[int, str], tuple[float, list]] = {}
+_ADVISOR_TICKER_TTL_SEC = 3.0
+_ADVISOR_CANDLE_TTL_SEC = {3: 3.0, 15: 15.0, 60: 30.0}
+
+
+@app.get("/api/advisor/market-states")
+async def api_advisor_market_states():
+    """중앙 캐시 기반 전체 KRW 시세·상장마켓·BTC 체력·패턴 상태 통합 API."""
+    now = time.time()
+    if (now - _advisor_ticker_cache["ts"]) >= _ADVISOR_TICKER_TTL_SEC or not _advisor_ticker_cache["prices"]:
+        async with _advisor_ticker_lock:
+            now_inner = time.time()
+            if (now_inner - _advisor_ticker_cache["ts"]) >= _ADVISOR_TICKER_TTL_SEC or not _advisor_ticker_cache["prices"]:
+                prices: dict[str, float] = {}
+                for row in bb_pattern_cache.get("data", []) or []:
+                    if isinstance(row, dict) and row.get("market") and row.get("price") is not None:
+                        prices[row["market"]] = float(row["price"])
+                try:
+                    async with httpx.AsyncClient(timeout=5.0) as client:
+                        resp = await client.get(
+                            "https://api.upbit.com/v1/ticker/all",
+                            params={"quote_currencies": "KRW"},
+                        )
+                        if resp.status_code == 200 and isinstance(resp.json(), list):
+                            for item in resp.json():
+                                m = item.get("market")
+                                p = item.get("trade_price")
+                                if m and p is not None:
+                                    prices[m] = float(p)
+                except Exception:
+                    pass
+                if prices:
+                    _advisor_ticker_cache["ts"] = now_inner
+                    _advisor_ticker_cache["prices"] = prices
+
+    return {
+        "status": bb_pattern_cache.get("status", "ok"),
+        "updated": bb_pattern_cache.get("updated"),
+        "btc_regime": bb_pattern_cache.get("btc_regime"),
+        "tradable_markets": list(krw_markets),
+        "prices": _advisor_ticker_cache["prices"],
+        "coins": bb_pattern_cache.get("data", []),
+    }
+
+
+@app.get("/api/advisor/candles/{interval}/{market}")
+async def api_advisor_candles(interval: int, market: str, count: int = 25):
+    """중앙 TTL 캐시 기반 분봉 조회 (다중 사용자 업비트 직접 호출 방지)."""
+    if interval not in (1, 3, 5, 15, 30, 60):
+        return JSONResponse({"status": "error", "message": "unsupported interval"}, status_code=400)
+    safe_count = max(1, min(200, int(count)))
+    cache_key = (interval, market)
+    ttl = _ADVISOR_CANDLE_TTL_SEC.get(interval, 5.0)
+    now = time.time()
+    cached = _advisor_candle_cache.get(cache_key)
+    if cached and (now - cached[0]) < ttl and len(cached[1]) >= safe_count:
+        return {"market": market, "interval": interval, "candles": cached[1][:safe_count]}
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(
+                f"https://api.upbit.com/v1/candles/minutes/{interval}",
+                params={"market": market, "count": max(safe_count, 25)},
+            )
+            if resp.status_code == 200 and isinstance(resp.json(), list):
+                rows = resp.json()
+                _advisor_candle_cache[cache_key] = (now, rows)
+                return {"market": market, "interval": interval, "candles": rows[:safe_count]}
+    except Exception:
+        pass
+    return {"market": market, "interval": interval, "candles": (cached[1][:safe_count] if cached else [])}
+
+
 # ===============================================================================================
 # WebSocket 및 기타 API
 # ===============================================================================================
